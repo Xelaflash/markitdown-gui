@@ -4,7 +4,7 @@ import SwiftUI
 
 enum JobState: Equatable {
     case queued
-    case converting
+    case converting(startedAt: Date)
     case done(URL)
     case failed(String)
 
@@ -41,7 +41,16 @@ final class ConversionStore {
 
     private(set) var isProcessing = false
 
+    /// Progress of the current batch: files added since the queue was last empty.
+    private(set) var batchTotal = 0
+    private(set) var batchCompleted = 0
+
     var pendingCount: Int { jobs.filter { !$0.state.isFinished }.count }
+
+    /// The job being converted right now, if any.
+    var currentJob: ConversionJob? {
+        jobs.first { if case .converting = $0.state { true } else { false } }
+    }
 
     /// What the UI lists, newest first: every unfinished job, plus enough
     /// finished ones to show at least five rows.
@@ -53,6 +62,11 @@ final class ConversionStore {
     func enqueue(_ urls: [URL]) {
         let files = urls.filter(\.isFileURL)
         guard !files.isEmpty else { return }
+        if pendingCount == 0 {
+            batchTotal = 0
+            batchCompleted = 0
+        }
+        batchTotal += files.count
         jobs.append(contentsOf: files.map { ConversionJob(input: $0) })
         trimHistory()
         if files.count > 1 { announce("\(files.count) files added") }
@@ -70,8 +84,9 @@ final class ConversionStore {
         while engineReady, let index = jobs.firstIndex(where: { $0.state == .queued }) {
             let id = jobs[index].id
             let input = jobs[index].input
-            update(id, .converting)
-            announce("Converting \(input.lastPathComponent)")
+            update(id, .converting(startedAt: Date()))
+            announce("Converting \(input.lastPathComponent), \(batchCompleted + 1) of \(batchTotal)")
+            defer { batchCompleted += 1 }
 
             let accessing = input.startAccessingSecurityScopedResource()
             defer { if accessing { input.stopAccessingSecurityScopedResource() } }

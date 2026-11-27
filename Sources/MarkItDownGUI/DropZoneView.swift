@@ -12,8 +12,13 @@ struct DropZoneView: View {
 
         VStack(spacing: 16) {
             dropZone
+            if store.pendingCount > 0 {
+                BatchProgressView()
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
             recentList
         }
+        .animation(.easeInOut(duration: 0.2), value: store.pendingCount > 0)
         .fileImporter(
             isPresented: $store.isImporterPresented,
             allowedContentTypes: [.item],
@@ -103,6 +108,68 @@ struct DropZoneView: View {
     }
 }
 
+/// Overall progress of the current batch: "Converting 2 of 5" with a bar.
+/// MarkItDown does not report progress within a file, so the bar advances per
+/// file and the current file shows its elapsed time instead.
+private struct BatchProgressView: View {
+    @Environment(ConversionStore.self) private var store
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(title)
+                    .font(.callout.weight(.medium))
+                Spacer()
+                if let job = store.currentJob, case .converting(let startedAt) = job.state {
+                    ElapsedText(since: startedAt)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            ProgressView(value: progressValue, total: Double(max(store.batchTotal, 1)))
+                .progressViewStyle(.linear)
+            if let job = store.currentJob {
+                Text(job.fileName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(store.currentJob.map { "Current file: \($0.fileName)" } ?? "")
+    }
+
+    private var current: Int { min(store.batchCompleted + 1, store.batchTotal) }
+
+    private var title: String {
+        if store.currentJob == nil { return "Waiting to convert \(store.pendingCount) file\(store.pendingCount == 1 ? "" : "s")" }
+        return store.batchTotal > 1 ? "Converting \(current) of \(store.batchTotal)" : "Converting"
+    }
+
+    /// Completed files, plus a half step for the one in progress so the bar moves.
+    private var progressValue: Double {
+        Double(store.batchCompleted) + (store.currentJob == nil ? 0 : 0.5)
+    }
+}
+
+/// "12s" / "1m 05s", updated every second.
+private struct ElapsedText: View {
+    let since: Date
+
+    var body: some View {
+        TimelineView(.periodic(from: since, by: 1)) { context in
+            Text(Self.format(context.date.timeIntervalSince(since)))
+        }
+    }
+
+    static func format(_ interval: TimeInterval) -> String {
+        let seconds = max(0, Int(interval))
+        return seconds < 60 ? "\(seconds)s" : String(format: "%dm %02ds", seconds / 60, seconds % 60)
+    }
+}
+
 /// One row of the recent conversions list.
 private struct JobRow: View {
     let job: ConversionJob
@@ -117,7 +184,14 @@ private struct JobRow: View {
                 Text(job.fileName)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if let detail {
+                if case .converting(let startedAt) = job.state {
+                    HStack(spacing: 4) {
+                        Text("Converting…")
+                        ElapsedText(since: startedAt).monospacedDigit()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                } else if let detail {
                     Text(detail)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -162,7 +236,7 @@ private struct JobRow: View {
     private var detail: String? {
         switch job.state {
         case .queued: "Waiting…"
-        case .converting: "Converting…"
+        case .converting: nil
         case .done(let output): "Saved as \(output.lastPathComponent)"
         case .failed(let message): message
         }
