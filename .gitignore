@@ -1,0 +1,37 @@
+# --- Build output ---
+# Swift Package Manager
+.build/
+.swiftpm/
+# App bundle, downloaded uv binary (scripts/build-app.sh, scripts/fetch-uv.sh)
+build/
+
+# --- Xcode (if the package is opened in Xcode) ---
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xccheckout
+*.moved-aside
+*.xcscmblueprint
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# --- macOS ---
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+.Spotlight-V100
+.Trashes
+
+# --- Editors ---
+.vscode/
+.idea/
+*.swp
+*~
+
+# --- Local environment ---
+.env
+.env.*
