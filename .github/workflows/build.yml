@@ -1,0 +1,38 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          swift --version
+
+      - name: Fetch uv (checksum-verified)
+        run: ./scripts/fetch-uv.sh
+
+      - name: Run tests
+        run: swift test
+
+      - name: Build app bundle
+        run: ./scripts/build-app.sh
+
+      - name: Verify bundle
+        run: |
+          APP="build/MarkItDown GUI.app"
+          test -x "$APP/Contents/MacOS/MarkItDownGUI"
+          test -x "$APP/Contents/Resources/uv"
+          "$APP/Contents/Resources/uv" --version
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --verify --deep --strict "$APP"
