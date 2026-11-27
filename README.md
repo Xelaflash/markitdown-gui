@@ -16,7 +16,7 @@ the first time you open it.
 
 - macOS 14 (Sonoma) or later, Apple silicon or Intel
 - Xcode Command Line Tools (to build the app). Install them with `xcode-select --install`
-- An internet connection on first launch, and about 400 MB of free disk space for the engine
+- An internet connection on first launch, and about 350 MB of free disk space for the engine
 
 ## Install
 
@@ -50,16 +50,22 @@ macOS will ask once for permission to save files to your Desktop. Click **Allow*
 | Convert files | Drop them on the window, or on the app's Dock icon (works even if the app is closed) |
 | Choose files instead | Click the drop zone, or press **⌘O** (multiple selection works) |
 | Follow progress | A bar shows "Converting 2 of 5", the current file and how long it has been running |
+| Stop | Click ⓧ on a file, or **Cancel All** (Esc) to stop the current file and skip the rest |
 | Find a result | Click the magnifying glass next to it (**Show in Finder**) |
 | Reset the engine | **Engine → Reinstall Engine…** |
 | See the engine files | **Engine → Open Engine Folder** |
 
 Files are converted one at a time, in the order you added them. If a file can't be
 converted (unsupported or corrupt), the app shows MarkItDown's error and does not
-create an empty `.md` file.
+create an empty `.md` file. A conversion that takes longer than 5 minutes is stopped,
+so one bad file can't block the queue.
 
-Supported formats are whatever MarkItDown supports: PDF, Word (`.docx`), PowerPoint (`.pptx`),
-Excel (`.xlsx`, `.xls`), HTML, CSV, JSON, XML, EPUB, ZIP, images (metadata), Outlook `.msg`, and more.
+Supported formats: PDF, Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`, `.xls`),
+Outlook (`.msg`), HTML, CSV, JSON, XML, EPUB, ZIP and plain text.
+
+Not included on purpose: audio transcription (MarkItDown would upload the audio to
+Google's speech service), YouTube transcripts, and the Azure cloud features.
+Everything is converted locally, on your Mac.
 
 ## Uninstall
 
@@ -82,27 +88,35 @@ Nothing else is written to your system.
 - **macOS says the app can't be opened**: this only happens if the `.app` was downloaded from somewhere rather than built locally. Build it yourself with `./install.sh`.
 - **Check the engine from Terminal**:
   ```bash
-  ~/Library/Application\ Support/markitdown-gui/bin/markitdown --version
+  ~/Library/Application\ Support/markitdown-gui/venv/bin/markitdown --version
   ```
 
 ## How it works
 
 ```
- MarkItDown GUI.app                       ~/Library/Application Support/markitdown-gui/
- ├─ SwiftUI app ──(first launch)──▶ uv ──▶ python/          uv-managed Python 3.12
- └─ Resources/uv                           tools/           markitdown[all] environment
-                                           bin/markitdown
+ MarkItDown GUI.app                        ~/Library/Application Support/markitdown-gui/
+ ├─ SwiftUI app ──(first launch)──▶ uv ──▶  python/   uv-managed Python 3.12
+ └─ Resources/                              venv/     MarkItDown + locked dependencies
+    ├─ uv                                   engine.json
+    └─ requirements.lock
 
- dropped file ──▶ bin/markitdown <file> -o <temp>.md ──▶ ~/Desktop/<name>.md
+ dropped file ──▶ venv/bin/markitdown <file> -o <temp>.md ──▶ ~/Desktop/<name>.md
 ```
 
 - The app bundles a single binary, **uv**, downloaded at build time and verified against
   the SHA-256 checksums in `versions.env`.
-- On first launch, uv installs Python and `markitdown[all]` into the engine folder with an
-  explicit environment (`UV_PYTHON_INSTALL_DIR`, `UV_TOOL_DIR`, `UV_TOOL_BIN_DIR`, `UV_CACHE_DIR`,
-  managed Python only, no config files), so it never touches your own Python setup, `~/.local` or `~/.cache`.
+- On first launch, uv creates a virtual environment on a uv-managed Python and installs
+  exactly the packages in `engine/requirements.lock`. Every package is pinned to one version
+  and checked against its SHA-256 hash (`--require-hashes`), and only pre-built wheels are
+  accepted (`--no-build`), so no package code runs at install time. A package that was
+  changed on PyPI is rejected.
+- uv runs with an explicit environment (`UV_PYTHON_INSTALL_DIR`, `UV_CACHE_DIR`, managed Python
+  only, no config files), so it never touches your own Python setup, `~/.local` or `~/.cache`.
+- `engine.json` records which lock file the engine was installed from. If a newer build of the
+  app ships a different lock, the engine is reinstalled automatically.
 - Each conversion runs the `markitdown` command-line tool. The output goes to a temporary file
   first and is moved to the Desktop only if it succeeded and contains text.
+- Conversions are stopped after 5 minutes, or when you click Cancel (SIGTERM, then SIGKILL).
 - MarkItDown doesn't report progress inside a single file, so progress is shown per file
   (with elapsed time for the current one).
 - The app is not sandboxed (a sandboxed app can't run other programs) and is signed ad hoc
@@ -114,8 +128,17 @@ Nothing else is written to your system.
   with the Command Line Tools only (no Xcode project).
 - **uv instead of bundling Python**: the app stays small (about 30 MB instead of 200+ MB), the engine
   is isolated from your system, and updating MarkItDown means changing one line.
-- **Pinned versions**: uv, Python and MarkItDown versions are pinned in `versions.env` and
-  only change deliberately.
+- **Pinned versions**: uv, Python and MarkItDown versions are pinned in `versions.env`, and every
+  Python package is pinned with a hash in `engine/requirements.lock`. They only change deliberately.
+
+### Security notes
+
+- MarkItDown parses your files with many Python libraries, without a sandbox and with your
+  user's permissions. Only convert files you would open anyway.
+- The app is not sandboxed and is signed ad hoc. That's normal for a locally built app.
+- Anything running as your user can modify the engine folder. The app trusts what it finds there.
+- If iCloud "Desktop & Documents" sync is on, converted text is uploaded to iCloud like any
+  other Desktop file.
 
 ## Repository layout
 
@@ -132,12 +155,16 @@ markitdown-gui/
 │   ├── Converter.swift           # Runs markitdown, picks the output name
 │   ├── ProcessRunner.swift       # Runs child processes off the main thread
 │   └── Paths.swift               # Engine, bundled uv and Desktop paths
-├── Tests/MarkItDownGUITests/     # Unit tests (output naming, error messages)
+├── Tests/MarkItDownGUITests/     # Unit tests (output naming, errors, timeout, cancel)
+├── engine/
+│   ├── requirements.in           # Generated: markitdown[extras]==version
+│   └── requirements.lock         # Every engine package, pinned with SHA-256 hashes
 ├── Resources/
 │   ├── Info.plist                # Bundle info, Dock-drop document types
 │   └── AppIcon.icns
 ├── scripts/
 │   ├── fetch-uv.sh               # Download pinned uv, verify SHA-256 → build/uv
+│   ├── lock-engine.sh            # Regenerate engine/requirements.lock
 │   ├── build-app.sh              # swift build → .app bundle → ad-hoc sign
 │   └── make-icon.swift           # Regenerates AppIcon.icns
 ├── install.sh                    # One-step build and install for users
@@ -157,10 +184,14 @@ swift test                       # run unit tests
 open "build/MarkItDown GUI.app"
 ```
 
-**Updating MarkItDown or uv:** edit `versions.env`.
-For uv, copy both checksums from the official release's `*.tar.gz.sha256` files
-(`https://github.com/astral-sh/uv/releases/tag/<version>`). Rebuild with `./install.sh`.
-On next launch, the app sees that the installed MarkItDown version doesn't match and reinstalls the engine.
+**Updating MarkItDown, its dependencies or the extras:** edit `MARKITDOWN_VERSION`,
+`MARKITDOWN_EXTRAS` or `PYTHON_VERSION` in `versions.env`, run `scripts/lock-engine.sh`,
+review the diff of `engine/requirements.lock`, commit it, and rebuild with `./install.sh`.
+Running `scripts/lock-engine.sh` alone also refreshes the dependencies to their latest
+compatible versions. On next launch, the app sees the new lock file and reinstalls the engine.
+
+**Updating uv:** edit `UV_VERSION` and copy both checksums from the official release's
+`*.tar.gz.sha256` files (`https://github.com/astral-sh/uv/releases/tag/<version>`).
 
 **Changing the icon:** edit `scripts/make-icon.swift` and run `swift scripts/make-icon.swift`.
 
