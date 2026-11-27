@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 
@@ -15,8 +16,9 @@ enum EngineState: Equatable {
     }
 }
 
-/// Installs and checks the MarkItDown engine: a uv-managed Python plus the
-/// `markitdown[all]` tool, all inside `Paths.engineRoot`.
+/// Installs and checks the MarkItDown engine: a uv-managed Python plus a virtual
+/// environment with MarkItDown and its hash-locked dependencies, all inside
+/// `Paths.engineRoot`.
 @MainActor
 @Observable
 final class EngineManager {
@@ -44,9 +46,11 @@ final class EngineManager {
         if !state.isReady { await install() }
     }
 
+    /// Ready only if MarkItDown runs, has the pinned version, and was installed
+    /// from the lock file bundled with this build of the app.
     func check() async {
         state = .checking
-        if let version = await installedVersion() {
+        if installedLockMatches(), let version = await installedVersion() {
             state = .ready(version: version)
         } else {
             state = .missing
@@ -66,21 +70,50 @@ final class EngineManager {
         log = []
         appendLog("Installing MarkItDown \(expectedVersion) with uv…")
 
+        guard let lockFile = Paths.bundledLockFile else {
+            state = .failed(message: "The bundled requirements.lock is missing. Rebuild the app with ./install.sh.")
+            return
+        }
+
         do {
             let fm = FileManager.default
-            for dir in [Paths.engineRoot, Paths.pythonDir, Paths.pythonBinDir, Paths.toolsDir, Paths.binDir, Paths.cacheDir] {
+            for dir in [Paths.engineRoot, Paths.pythonDir, Paths.pythonBinDir, Paths.cacheDir] {
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             }
+            // Folders left by earlier versions of the app, which used `uv tool install`.
+            for legacy in Paths.legacyDirs where fm.fileExists(atPath: legacy.path) {
+                try? fm.removeItem(at: legacy)
+            }
 
-            let result = try await ProcessRunner.run(
+            let logLine: @Sendable (String) -> Void = { [weak self] line in
+                Task { @MainActor in self?.appendLog(line) }
+            }
+
+            // 1. A fresh virtual environment on a uv-managed Python.
+            let venv = try await ProcessRunner.run(
                 uv,
-                arguments: ["tool", "install", "--force", "--python", pythonVersion,
-                            "markitdown[all]==\(expectedVersion)"],
+                arguments: ["venv", "--clear", "--python", pythonVersion, Paths.venvDir.path],
                 environment: uvEnvironment(),
                 currentDirectory: Paths.engineRoot,
-                onLine: { [weak self] line in
-                    Task { @MainActor in self?.appendLog(line) }
-                }
+                onLine: logLine
+            )
+            guard venv.succeeded else {
+                await Task.yield()
+                state = .failed(message: Self.installFailureMessage(from: venv))
+                return
+            }
+
+            // 2. Exactly the packages in the lock file, each verified against its
+            //    SHA-256 hash, from pre-built wheels only (no code runs at install time).
+            let result = try await ProcessRunner.run(
+                uv,
+                arguments: ["pip", "install",
+                            "--python", Paths.venvDir.appending(path: "bin/python").path,
+                            "--require-hashes", "--no-deps", "--no-build", "--strict",
+                            "-r", lockFile.path],
+                environment: uvEnvironment(),
+                currentDirectory: Paths.engineRoot,
+                onLine: logLine
             )
             // Let queued log lines land before deciding the final state.
             await Task.yield()
@@ -134,7 +167,8 @@ final class EngineManager {
     private func installedVersion() async -> String? {
         guard FileManager.default.isExecutableFile(atPath: Paths.markitdown.path) else { return nil }
         guard let result = try? await ProcessRunner.run(
-            Paths.markitdown, arguments: ["--version"], environment: ProcessRunner.baseEnvironment()
+            Paths.markitdown, arguments: ["--version"], environment: ProcessRunner.baseEnvironment(),
+            timeout: .seconds(60)
         ), result.succeeded else { return nil }
         // Output looks like "markitdown 0.1.9".
         let output = (result.stdout + " " + result.stderr)
@@ -147,8 +181,6 @@ final class EngineManager {
         env["UV_PYTHON_INSTALL_DIR"] = Paths.pythonDir.path
         env["UV_PYTHON_BIN_DIR"] = Paths.pythonBinDir.path
         env["UV_PYTHON_INSTALL_BIN"] = "0"
-        env["UV_TOOL_DIR"] = Paths.toolsDir.path
-        env["UV_TOOL_BIN_DIR"] = Paths.binDir.path
         env["UV_CACHE_DIR"] = Paths.cacheDir.path
         env["UV_MANAGED_PYTHON"] = "1"   // only uv-managed Python, never the system one
         env["UV_NO_CONFIG"] = "1"        // ignore any uv.toml / pyproject.toml
@@ -158,18 +190,36 @@ final class EngineManager {
     }
 
     private func writeEngineInfo(version: String) {
-        let info: [String: String] = [
+        var info: [String: String] = [
             "markitdownVersion": version,
             "pythonVersion": pythonVersion,
             "installedAt": ISO8601DateFormatter().string(from: Date()),
         ]
+        if let lockHash = Self.bundledLockHash() { info["lockSHA256"] = lockHash }
         if let data = try? JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: Paths.engineInfo, options: .atomic)
         }
     }
 
+    /// Compares the lock file hash recorded at install time with this app's lock file.
+    private func installedLockMatches() -> Bool {
+        guard let expected = Self.bundledLockHash(),
+              let data = try? Data(contentsOf: Paths.engineInfo),
+              let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let recorded = info["lockSHA256"] as? String else { return false }
+        return recorded == expected
+    }
+
+    private static func bundledLockHash() -> String? {
+        guard let url = Paths.bundledLockFile, let data = try? Data(contentsOf: url) else { return nil }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
     private static func installFailureMessage(from result: ProcessResult) -> String {
         let all = (result.stderr + "\n" + result.stdout).lowercased()
+        if all.contains("hash mismatch") {
+            return "A downloaded package did not match its expected checksum, so the install was stopped. Try again later; if it keeps happening, report it."
+        }
         let networkHints = ["dns", "network", "connect", "timed out", "timeout", "offline",
                             "failed to fetch", "failed to download", "could not resolve", "tls"]
         if networkHints.contains(where: all.contains) {

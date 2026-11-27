@@ -12,13 +12,26 @@ enum Paths {
 
     static let pythonDir = engineRoot.appending(path: "python", directoryHint: .isDirectory)
     static let pythonBinDir = engineRoot.appending(path: "python-bin", directoryHint: .isDirectory)
-    static let toolsDir = engineRoot.appending(path: "tools", directoryHint: .isDirectory)
-    static let binDir = engineRoot.appending(path: "bin", directoryHint: .isDirectory)
+    /// Virtual environment holding MarkItDown and its locked dependencies.
+    static let venvDir = engineRoot.appending(path: "venv", directoryHint: .isDirectory)
     static let cacheDir = engineRoot.appending(path: "cache", directoryHint: .isDirectory)
     static let engineInfo = engineRoot.appending(path: "engine.json")
 
-    /// The `markitdown` CLI installed by uv.
-    static let markitdown = binDir.appending(path: "markitdown")
+    /// Left by app versions that used `uv tool install`; removed on the next install.
+    static let legacyDirs = [
+        engineRoot.appending(path: "tools", directoryHint: .isDirectory),
+        engineRoot.appending(path: "bin", directoryHint: .isDirectory),
+    ]
+
+    /// The `markitdown` CLI inside the virtual environment.
+    static let markitdown = venvDir.appending(path: "bin/markitdown")
+
+    /// `engine/requirements.lock`, copied into the app bundle at build time.
+    static var bundledLockFile: URL? {
+        guard let url = Bundle.main.resourceURL?.appending(path: "requirements.lock"),
+              FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
+    }
 
     /// The `uv` binary copied into the app bundle at build time.
     static var bundledUV: URL? {

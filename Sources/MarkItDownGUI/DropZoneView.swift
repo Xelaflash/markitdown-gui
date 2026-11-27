@@ -125,6 +125,11 @@ private struct BatchProgressView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
+                Button("Cancel All", role: .cancel) { store.cancelAll() }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
+                    .help("Stop the current conversion and skip the waiting files (Esc)")
             }
             ProgressView(value: progressValue, total: Double(max(store.batchTotal, 1)))
                 .progressViewStyle(.linear)
@@ -136,7 +141,7 @@ private struct BatchProgressView: View {
                     .truncationMode(.middle)
             }
         }
-        .accessibilityElement(children: .ignore)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel(title)
         .accessibilityValue(store.currentJob.map { "Current file: \($0.fileName)" } ?? "")
     }
@@ -172,6 +177,7 @@ private struct ElapsedText: View {
 
 /// One row of the recent conversions list.
 private struct JobRow: View {
+    @Environment(ConversionStore.self) private var store
     let job: ConversionJob
 
     var body: some View {
@@ -213,6 +219,18 @@ private struct JobRow: View {
                 .help("Show in Finder")
                 .accessibilityLabel("Show \(output.lastPathComponent) in Finder")
             }
+
+            if !job.state.isFinished {
+                Button {
+                    store.cancel(job.id)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Cancel")
+                .accessibilityLabel("Cancel \(job.fileName)")
+            }
         }
         .padding(.vertical, 5)
         .padding(.horizontal, 8)
@@ -230,6 +248,8 @@ private struct JobRow: View {
             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
         case .failed:
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+        case .cancelled:
+            Image(systemName: "minus.circle").foregroundStyle(.secondary)
         }
     }
 
@@ -239,6 +259,7 @@ private struct JobRow: View {
         case .converting: nil
         case .done(let output): "Saved as \(output.lastPathComponent)"
         case .failed(let message): message
+        case .cancelled: "Cancelled"
         }
     }
 
@@ -248,6 +269,7 @@ private struct JobRow: View {
         case .converting: "converting"
         case .done(let output): "done, saved as \(output.lastPathComponent) on the Desktop"
         case .failed(let message): "failed: \(message)"
+        case .cancelled: "cancelled"
         }
     }
 }

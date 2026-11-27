@@ -41,6 +41,19 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 install -m 0755 "$UV_BIN" "$APP/Contents/Resources/uv"
 
+# The engine lock must match the pinned MarkItDown version.
+LOCK="$ROOT/engine/requirements.lock"
+if ! grep -q "^markitdown==${MARKITDOWN_VERSION}\b" "$LOCK"; then
+  echo "error: engine/requirements.lock does not pin markitdown==${MARKITDOWN_VERSION}." >&2
+  echo "Run scripts/lock-engine.sh and commit the result." >&2
+  exit 1
+fi
+if ! grep -q -- '--hash=sha256:' "$LOCK"; then
+  echo "error: engine/requirements.lock has no hashes. Run scripts/lock-engine.sh." >&2
+  exit 1
+fi
+cp "$LOCK" "$APP/Contents/Resources/requirements.lock"
+
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/licenses/LICENSE"
 cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/licenses/THIRD_PARTY_NOTICES.md"
 cp "$ROOT"/licenses/* "$APP/Contents/Resources/licenses/"

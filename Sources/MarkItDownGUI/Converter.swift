@@ -5,9 +5,11 @@ enum ConversionError: LocalizedError, Equatable {
     case engineMissing
     case failed(String)
     case emptyOutput
+    case timedOut(minutes: Int)
 
     var errorDescription: String? {
         switch self {
+        case .timedOut(let minutes): "Stopped after \(minutes) minutes. The file may be too large or malformed."
         case .isFolder: "Folders can't be converted. Drop the files inside it instead."
         case .engineMissing: "The MarkItDown engine is not installed."
         case .failed(let message): message
@@ -18,6 +20,10 @@ enum ConversionError: LocalizedError, Equatable {
 
 /// Runs the `markitdown` CLI for one file and places the result in the output folder.
 enum Converter {
+    /// A single conversion is stopped after this long, so a malformed or huge
+    /// file can't hang the queue forever.
+    static let timeoutMinutes = 5
+
     /// Converts `input` and returns the URL of the new `.md` file.
     ///
     /// MarkItDown writes to a temporary file first; it is moved into place only
@@ -39,12 +45,19 @@ enum Converter {
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let tempOutput = tempDir.appending(path: "output.md")
 
-        let result = try await ProcessRunner.run(
-            Paths.markitdown,
-            arguments: [input.path, "-o", tempOutput.path],
-            environment: ProcessRunner.baseEnvironment(),
-            currentDirectory: tempDir
-        )
+        let result: ProcessResult
+        do {
+            result = try await ProcessRunner.run(
+                Paths.markitdown,
+                arguments: [input.path, "-o", tempOutput.path],
+                environment: ProcessRunner.baseEnvironment(),
+                currentDirectory: tempDir,
+                timeout: .seconds(timeoutMinutes * 60)
+            )
+        } catch ProcessError.timedOut {
+            throw ConversionError.timedOut(minutes: timeoutMinutes)
+        }
+        try Task.checkCancellation()
 
         guard result.succeeded else {
             let message = OutputTrimmer.errorSummary(result.stderr)

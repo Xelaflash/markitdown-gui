@@ -8,17 +8,29 @@ struct ProcessResult: Sendable {
     var succeeded: Bool { status == 0 }
 }
 
+enum ProcessError: Error, Equatable {
+    /// The process ran longer than the allowed time and was stopped.
+    case timedOut(Duration)
+}
+
 /// Runs a child process off the main actor and collects its output.
 enum ProcessRunner {
-    /// - Parameter onLine: called (on a background thread) for every line written
-    ///   to stdout or stderr, as it arrives.
+    /// - Parameters:
+    ///   - timeout: stop the process (SIGTERM, then SIGKILL) and throw
+    ///     `ProcessError.timedOut` if it runs longer than this.
+    ///   - onLine: called (on a background thread) for every line written
+    ///     to stdout or stderr, as it arrives.
+    /// - Throws: `CancellationError` if the calling task is cancelled; the
+    ///   process is stopped in that case too.
     static func run(
         _ executable: URL,
         arguments: [String],
         environment: [String: String],
         currentDirectory: URL? = nil,
+        timeout: Duration? = nil,
         onLine: (@Sendable (String) -> Void)? = nil
     ) async throws -> ProcessResult {
+        try Task.checkCancellation()
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
@@ -34,13 +46,34 @@ enum ProcessRunner {
         let exit = ExitWaiter()
         process.terminationHandler = { exit.finish($0.terminationStatus) }
 
-        try process.run()
+        let stopper = ProcessStopper(process)
 
-        async let out = collect(outPipe.fileHandleForReading, onLine: onLine)
-        async let err = collect(errPipe.fileHandleForReading, onLine: onLine)
-        let (stdout, stderr) = try await (out, err)
-        let status = await exit.wait()
-        return ProcessResult(status: status, stdout: stdout, stderr: stderr)
+        return try await withTaskCancellationHandler {
+            try process.run()
+            stopper.didStart()
+
+            let watchdog = timeout.map { limit in
+                Task.detached {
+                    try await Task.sleep(for: limit)
+                    stopper.stop(reason: .timedOut)
+                }
+            }
+            defer { watchdog?.cancel() }
+
+            // Reading ends when the process exits (or is stopped) and closes its pipes.
+            async let out = collect(outPipe.fileHandleForReading, onLine: onLine)
+            async let err = collect(errPipe.fileHandleForReading, onLine: onLine)
+            let (stdout, stderr) = try await (out, err)
+            let status = await exit.wait()
+
+            switch stopper.reason {
+            case .cancelled: throw CancellationError()
+            case .timedOut: throw ProcessError.timedOut(timeout ?? .zero)
+            case nil: return ProcessResult(status: status, stdout: stdout, stderr: stderr)
+            }
+        } onCancel: {
+            stopper.stop(reason: .cancelled)
+        }
     }
 
     /// A minimal environment for child processes. Nothing from the user's shell
@@ -73,6 +106,50 @@ enum ProcessRunner {
             onLine?(line)
         }
         return lines.joined(separator: "\n")
+    }
+}
+
+/// Stops a process on cancellation or timeout: SIGTERM first, then SIGKILL if
+/// it is still running a few seconds later. Safe to call before the process starts.
+private final class ProcessStopper: @unchecked Sendable {
+    enum Reason { case cancelled, timedOut }
+
+    private let lock = NSLock()
+    private let process: Process
+    private var started = false
+    private var _reason: Reason?
+
+    init(_ process: Process) { self.process = process }
+
+    var reason: Reason? {
+        lock.lock(); defer { lock.unlock() }
+        return _reason
+    }
+
+    func didStart() {
+        lock.lock()
+        started = true
+        let pending = _reason != nil
+        lock.unlock()
+        if pending { terminate() }
+    }
+
+    func stop(reason: Reason) {
+        lock.lock()
+        guard _reason == nil else { lock.unlock(); return }
+        _reason = reason
+        let canTerminate = started
+        lock.unlock()
+        if canTerminate { terminate() }
+    }
+
+    private func terminate() {
+        guard process.isRunning else { return }
+        let pid = process.processIdentifier
+        process.terminate()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) { [process] in
+            if process.isRunning { kill(pid, SIGKILL) }
+        }
     }
 }
 

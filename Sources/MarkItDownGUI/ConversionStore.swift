@@ -7,10 +7,11 @@ enum JobState: Equatable {
     case converting(startedAt: Date)
     case done(URL)
     case failed(String)
+    case cancelled
 
     var isFinished: Bool {
         switch self {
-        case .done, .failed: true
+        case .done, .failed, .cancelled: true
         case .queued, .converting: false
         }
     }
@@ -73,6 +74,29 @@ final class ConversionStore {
         startIfNeeded()
     }
 
+    /// Cancel one job: a queued job is skipped, a running conversion is stopped.
+    func cancel(_ id: UUID) {
+        guard let index = jobs.firstIndex(where: { $0.id == id }) else { return }
+        switch jobs[index].state {
+        case .queued:
+            jobs[index].state = .cancelled
+            batchCompleted += 1
+            announce("\(jobs[index].fileName) cancelled")
+        case .converting:
+            currentConversion?.cancel()
+        default:
+            break
+        }
+    }
+
+    /// Cancel the running conversion and everything still waiting.
+    func cancelAll() {
+        for job in jobs where job.state == .queued { cancel(job.id) }
+        currentConversion?.cancel()
+    }
+
+    @ObservationIgnored private var currentConversion: Task<URL, Error>?
+
     private func startIfNeeded() {
         guard engineReady, !isProcessing, jobs.contains(where: { $0.state == .queued }) else { return }
         isProcessing = true
@@ -91,10 +115,17 @@ final class ConversionStore {
             let accessing = input.startAccessingSecurityScopedResource()
             defer { if accessing { input.stopAccessingSecurityScopedResource() } }
 
+            let conversion = Task { try await Converter.convert(input) }
+            currentConversion = conversion
+            defer { currentConversion = nil }
+
             do {
-                let output = try await Converter.convert(input)
+                let output = try await conversion.value
                 update(id, .done(output))
                 announce("\(input.lastPathComponent) converted to \(output.lastPathComponent)")
+            } catch is CancellationError {
+                update(id, .cancelled)
+                announce("\(input.lastPathComponent) cancelled")
             } catch {
                 let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 update(id, .failed(message))
